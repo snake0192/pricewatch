@@ -1,0 +1,18 @@
+services:
+  pricewatch:
+    image: ghcr.io/snake0192/pricewatch:latest
+    restart: unless-stopped
+    ports:
+      - '13365:8080'
+    environment:
+      INTERVAL_HOURS: '6'
+      DB: /data/prices.db
+      TZ: Europe/Berlin
+    volumes:
+      - prices:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  prices:
