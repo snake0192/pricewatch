@@ -1,5 +1,7 @@
 import re, unicodedata, os, sqlite3, threading, time, json, decimal, urllib.parse, urllib.request, urllib.robotparser, ipaddress, socket
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from urllib.error import HTTPError, URLError
 from flask import Flask, request, redirect, render_template_string, abort
 from bs4 import BeautifulSoup
 app=Flask(__name__)
@@ -37,7 +39,7 @@ def validate(url):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*a,**kw): return None
 def fetch(url):
- validate(url); opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({})); req=urllib.request.Request(url,headers={'User-Agent':'PriceWatch/1.1','Accept':'text/html,text/plain'})
+ validate(url); opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({})); req=urllib.request.Request(url,headers={'User-Agent':'PriceWatch/1.2','Accept':'text/html,text/plain'})
  with opener.open(req,timeout=20) as r:
   data=r.read(4000001)
   if len(data)>4000000: raise ValueError('Antwort zu groß')
@@ -66,12 +68,58 @@ def extract(html):
  if not prices: raise ValueError('Kein eindeutiges verfügbares EUR-Angebot gefunden')
  if len(set(prices))!=1: raise ValueError('Mehrere Preise/Varianten – eindeutige Produktseite nötig')
  return prices[0]
+def browser_fetch(url):
+ # Browser is opt-in per trusted origin; never retry a denied HTTP request.
+ from playwright.sync_api import sync_playwright
+ origin=validate(url).netloc
+ allowed={x.strip().lower() for x in os.getenv('BROWSER_HOSTS','').split(',') if x.strip()}
+ if origin.lower() not in allowed: raise ValueError('Browser für diese Domain nicht freigegeben (BROWSER_HOSTS)')
+ with sync_playwright() as pw:
+  browser=pw.chromium.launch(headless=True,chromium_sandbox=True)
+  try:
+   context=browser.new_context(user_agent='PriceWatch/1.2',service_workers='block',accept_downloads=False)
+   def route(r):
+    try:
+     p=validate(r.request.url)
+     if p.netloc!=origin or r.request.redirected_from or r.request.resource_type not in ('document','script','xhr','fetch','stylesheet'): return r.abort()
+     r.continue_()
+    except Exception: r.abort()
+   context.route('**/*',route)
+   page=context.new_page()
+   response=page.goto(url,wait_until='domcontentloaded',timeout=20000)
+   if not response or response.status>=400: raise ValueError('Browser: Zugriff verweigert oder HTTP-Fehler')
+   page.wait_for_timeout(2500)
+   html=page.content()
+   if len(html)>4000000: raise ValueError('Browser-Antwort zu groß')
+   return html
+  finally: browser.close()
+def price_for(url):
+ p=validate(url); robots=urllib.robotparser.RobotFileParser()
+ try: robots.parse(fetch('https://'+p.netloc+'/robots.txt').splitlines())
+ except HTTPError as e:
+  if e.code not in (404,410): raise
+  robots.parse([])
+ if not robots.can_fetch('PriceWatch',url): raise ValueError('robots.txt untersagt Abfrage')
+ html=fetch(url)
+ try: return extract(html)
+ except ValueError as e:
+  if str(e)!='Kein eindeutiges verfügbares EUR-Angebot gefunden': raise
+  return extract(browser_fetch(url))
+def friendly_error(e):
+ if isinstance(e,HTTPError):
+  if e.code in (401,403): return f'HTTP {e.code}: Zugriff verweigert. Andere zugelassene Preisquelle verwenden.'
+  if e.code==429: return 'HTTP 429: Zu viele Anfragen. Nächste reguläre Prüfung abwarten.'
+  return f'HTTP {e.code}: Quelle derzeit nicht abrufbar.'
+ if isinstance(e,(TimeoutError,URLError)): return 'Netzwerkfehler oder Zeitüberschreitung: '+str(e)[:180]
+ return str(e)[:300]
+@app.template_filter('localtime')
+def localtime(value):
+ try: return datetime.fromisoformat(value).astimezone(ZoneInfo('Europe/Berlin')).strftime('%d.%m.%Y %H:%M:%S %Z')
+ except (ValueError,TypeError): return value
 def check(s):
  try:
-  p=validate(s['url']); robots=urllib.robotparser.RobotFileParser(); robots.parse(fetch('https://'+p.netloc+'/robots.txt').splitlines())
-  if not robots.can_fetch('PriceWatch',s['url']): raise ValueError('robots.txt untersagt Abfrage')
-  price=extract(fetch(s['url']))+s['shipping']; error=None
- except Exception as e: price=None; error=str(e)[:300]
+  price=price_for(s['url'])+s['shipping']; error=None
+ except Exception as e: price=None; error=friendly_error(e)
  with db() as c:
   if c.execute('SELECT 1 FROM sources WHERE id=?',(s['id'],)).fetchone(): c.execute('INSERT INTO checks(source,stamp,price,error) VALUES (?,?,?,?)',(s['id'],datetime.now(timezone.utc).isoformat(timespec='seconds'),price,error))
 def worker():
@@ -110,12 +158,12 @@ def home():
   for p in c.execute('SELECT * FROM products').fetchall():
    d=dict(p); d['sources']=[]
    for s in c.execute('SELECT * FROM sources WHERE product=?',(p['id'],)).fetchall():
-    q=dict(s); q['history']=c.execute('SELECT * FROM checks WHERE source=? ORDER BY id DESC LIMIT 100',(s['id'],)).fetchall(); q['last']=q['history'][0] if q['history'] else None; d['sources'].append(q)
+    q=dict(s); q['history']=c.execute('SELECT * FROM checks WHERE source=? ORDER BY id DESC LIMIT 100',(s['id'],)).fetchall(); q['last']=q['history'][0] if q['history'] else None; q['last_ok']=c.execute('SELECT * FROM checks WHERE source=? AND price IS NOT NULL ORDER BY id DESC LIMIT 1',(s['id'],)).fetchone(); d['sources'].append(q)
    valid=[s['last']['price'] for s in d['sources'] if s['last'] and s['last']['price'] is not None]; d['best']=min(valid) if valid else None; products.append(d)
  return render_template_string(TEMPLATE,products=products,interval=interval//3600)
 @app.template_filter('eur')
 def eur(v): return '–' if v is None else f'{v/100:.2f}'.replace('.',',')+' €'
-TEMPLATE='''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PriceWatch</title><style>body{font:16px system-ui;background:#eef2f6;color:#17283b;max-width:1000px;margin:32px auto;padding:0 16px}article,header{background:white;padding:24px;border-radius:14px;margin:16px 0}input,button{font:inherit;padding:9px;margin:4px;border:1px solid #aab8c5;border-radius:6px}button{background:#164e78;color:white;cursor:pointer}form{display:flex;flex-wrap:wrap;align-items:center}a{overflow-wrap:anywhere}table{width:100%;text-align:left}td,th{padding:6px;border-bottom:1px solid #ddd}.alarm{color:#087344;font-weight:bold}.error{color:#a32b20}svg{width:100%;height:100px}</style><header><h1>PriceWatch 1.1</h1><p>Automatische Prüfung alle {{interval}} Stunden · Preise inkl. eingetragener Versandkosten · vorausgefüllter Versand 0 € bitte prüfen</p><form method="post" action="/action"><button name="action" value="check">Jetzt prüfen</button></form><form method="post" action="/action"><input name="name" placeholder="Artikelname" required><input name="target" type="number" min="0" step="0.01" placeholder="Wunschpreis"><button name="action" value="add">Artikel hinzufügen</button></form></header>{% for p in products %}<article><h2>{{p.name}}</h2><h1>{{p.best|eur}}</h1>{% if p.best is not none and p.target is not none and p.best <= p.target %}<p class="alarm">Wunschpreis erreicht!</p>{% endif %}<form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><label>Wunschpreis <input name="target" type="number" min="0" step="0.01" value="{{p.target/100 if p.target is not none else ''}}"></label><button name="action" value="target">Speichern</button></form><form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><input name="url" type="url" placeholder="HTTPS-Produktseite" required><label>Versand € <input name="shipping" type="number" min="0" step="0.01" value="0" required></label><button name="action" value="source">Shop hinzufügen</button></form><form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><button name="action" value="discover">Bekannte Shops hinzufügen</button></form><p>Weitere Händler: <a href="https://www.google.com/search?q={{(p.name ~ ' kaufen Deutschland')|urlencode}}" target="_blank" rel="noopener noreferrer">Websuche öffnen</a> · <a href="https://geizhals.de/?fs={{p.name|urlencode}}" target="_blank" rel="noopener noreferrer">Geizhals</a></p>{% if not p.sources %}<p>Noch keine Quellen. Bitte konkrete Produktseiten hinzufügen.</p>{% endif %}{% for s in p.sources %}<hr><a href="{{s.url}}" rel="noreferrer">{{s.url}}</a><p>{{s.last.price|eur if s.last else 'Noch nicht geprüft'}} · {{s.last.stamp if s.last else ''}}</p>{% if s.last and s.last.error %}<p class="error">{{s.last.error}}</p>{% endif %}{% set vals=s.history|rejectattr('price','none')|map(attribute='price')|list|reverse|list %}{% if vals|length > 1 %}<svg viewBox="0 0 600 100" preserveAspectRatio="none" role="img" aria-label="Preisverlauf"><polyline fill="none" stroke="#1672aa" stroke-width="2" points="{% for v in vals %}{{loop.index0*600/(vals|length-1)}},{{90-80*(v-vals|min)/([1,vals|max-vals|min]|max)}} {% endfor %}"/></svg>{% endif %}<details><summary>Preisverlauf (letzte 100 Prüfungen)</summary><table><tr><th>Zeit (UTC)</th><th>Gesamtpreis</th><th>Status</th></tr>{% for h in s.history %}<tr><td>{{h.stamp}}</td><td>{{h.price|eur}}</td><td>{{h.error or 'OK'}}</td></tr>{% endfor %}</table></details><form method="post" action="/action"><input type="hidden" name="id" value="{{s.id}}"><button name="action" value="remove">Quelle löschen</button></form>{% endfor %}<form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><button name="action" value="delete">Artikel samt Verlauf löschen</button></form></article>{% endfor %}</html>'''
+TEMPLATE='''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PriceWatch</title><style>body{font:16px system-ui;background:#eef2f6;color:#17283b;max-width:1000px;margin:32px auto;padding:0 16px}article,header{background:white;padding:24px;border-radius:14px;margin:16px 0}input,button{font:inherit;padding:9px;margin:4px;border:1px solid #aab8c5;border-radius:6px}button{background:#164e78;color:white;cursor:pointer}form{display:flex;flex-wrap:wrap;align-items:center}a{overflow-wrap:anywhere}table{width:100%;text-align:left}td,th{padding:6px;border-bottom:1px solid #ddd}.alarm{color:#087344;font-weight:bold}.error{color:#a32b20}svg{width:100%;height:100px}</style><header><h1>PriceWatch 1.2</h1><p>Automatische Prüfung alle {{interval}} Stunden · Preise inkl. eingetragener Versandkosten · vorausgefüllter Versand 0 € bitte prüfen</p><form method="post" action="/action"><button name="action" value="check">Jetzt prüfen</button></form><form method="post" action="/action"><input name="name" placeholder="Artikelname" required><input name="target" type="number" min="0" step="0.01" placeholder="Wunschpreis"><button name="action" value="add">Artikel hinzufügen</button></form></header>{% for p in products %}<article><h2>{{p.name}}</h2><h1>{{p.best|eur}}</h1>{% if p.best is not none and p.target is not none and p.best <= p.target %}<p class="alarm">Wunschpreis erreicht!</p>{% endif %}<form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><label>Wunschpreis <input name="target" type="number" min="0" step="0.01" value="{{p.target/100 if p.target is not none else ''}}"></label><button name="action" value="target">Speichern</button></form><form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><input name="url" type="url" placeholder="HTTPS-Produktseite" required><label>Versand € <input name="shipping" type="number" min="0" step="0.01" value="0" required></label><button name="action" value="source">Shop hinzufügen</button></form><form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><button name="action" value="discover">Bekannte Shops hinzufügen</button></form><p>Weitere Händler: <a href="https://www.google.com/search?q={{(p.name ~ ' kaufen Deutschland')|urlencode}}" target="_blank" rel="noopener noreferrer">Websuche öffnen</a> · <a href="https://www.idealo.de/preisvergleich/MainSearchProductCategory.html?q={{p.name|urlencode}}" target="_blank" rel="noopener noreferrer">Idealo</a> · <a href="https://geizhals.de/?fs={{p.name|urlencode}}" target="_blank" rel="noopener noreferrer">Geizhals</a></p>{% if not p.sources %}<p>Noch keine Quellen. Bitte konkrete Produktseiten hinzufügen.</p>{% endif %}{% for s in p.sources %}<hr><a href="{{s.url}}" rel="noreferrer">{{s.url}}</a><p>{{s.last.price|eur if s.last else 'Noch nicht geprüft'}} · {{s.last.stamp|localtime if s.last else ''}}</p>{% if s.last_ok %}<p>Letzter erfolgreicher Preis: {{s.last_ok.price|eur}} · {{s.last_ok.stamp|localtime}}</p>{% endif %}{% if s.last and s.last.error %}<p class="error">{{s.last.error}}</p>{% endif %}{% set vals=s.history|rejectattr('price','none')|map(attribute='price')|list|reverse|list %}{% if vals|length > 1 %}<svg viewBox="0 0 600 100" preserveAspectRatio="none" role="img" aria-label="Preisverlauf"><polyline fill="none" stroke="#1672aa" stroke-width="2" points="{% for v in vals %}{{loop.index0*600/(vals|length-1)}},{{90-80*(v-vals|min)/([1,vals|max-vals|min]|max)}} {% endfor %}"/></svg>{% endif %}<details><summary>Preisverlauf (letzte 100 Prüfungen)</summary><table><tr><th>Zeit (Berlin)</th><th>Gesamtpreis</th><th>Status</th></tr>{% for h in s.history %}<tr><td>{{h.stamp|localtime}}</td><td>{{h.price|eur}}</td><td>{{h.error or 'OK'}}</td></tr>{% endfor %}</table></details><form method="post" action="/action"><input type="hidden" name="id" value="{{s.id}}"><button name="action" value="remove">Quelle löschen</button></form>{% endfor %}<form method="post" action="/action"><input type="hidden" name="id" value="{{p.id}}"><button name="action" value="delete">Artikel samt Verlauf löschen</button></form></article>{% endfor %}</html>'''
 if __name__=='__main__':
  from waitress import serve
  init(); threading.Thread(target=worker,daemon=True).start(); serve(app,host='0.0.0.0',port=8080)

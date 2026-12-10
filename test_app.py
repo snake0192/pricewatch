@@ -33,3 +33,12 @@ class TestPriceWatch(unittest.TestCase):
                     self.assertEqual(c.execute('SELECT target FROM products').fetchone()[0],19900)
                     self.assertEqual(c.execute('SELECT price FROM checks').fetchone()[0],20000)
             finally: app.DB=old
+    def test_denied_no_browser(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from urllib.parse import urlsplit
+        with patch.object(app,'validate',side_effect=urlsplit), patch.object(app,'fetch',side_effect=['User-agent: *\nAllow: /',HTTPError('https://example.com',403,'Forbidden',{},None)]), patch.object(app,'browser_fetch') as browser:
+            with self.assertRaises(HTTPError): app.price_for('https://example.com/product')
+            browser.assert_not_called()
+    def test_localtime(self):
+        self.assertIn('10.12.2026 10:55:05',app.localtime('2026-12-10T09:55:05+00:00'))
