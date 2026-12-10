@@ -16,3 +16,20 @@ class TestPriceWatch(unittest.TestCase):
         self.assertEqual(app.extract('<script type="application/ld+json">{"@type":"Product","offers":{"@type":"Offer","priceCurrency":"EUR","price":"199.99","availability":"https://schema.org/InStock"}}</script>'),19999)
     def test_no_price(self):
         with self.assertRaises(ValueError): app.extract('<html></html>')
+    def test_migration(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = app.DB
+            try:
+                app.DB = os.path.join(d, 'test.db')
+                app.init()
+                with app.db() as c:
+                    p=c.execute('SELECT id FROM products').fetchone()[0]
+                    c.execute('UPDATE products SET target=19900 WHERE id=?',(p,))
+                    source=c.execute('SELECT id FROM sources LIMIT 1').fetchone()[0]
+                    c.execute('INSERT INTO checks(source,stamp,price) VALUES (?,?,?)',(source,'test',20000))
+                app.init()
+                with app.db() as c:
+                    self.assertEqual(c.execute('SELECT count(*) FROM sources').fetchone()[0],2)
+                    self.assertEqual(c.execute('SELECT target FROM products').fetchone()[0],19900)
+                    self.assertEqual(c.execute('SELECT price FROM checks').fetchone()[0],20000)
+            finally: app.DB=old
